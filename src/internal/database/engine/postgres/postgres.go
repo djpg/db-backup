@@ -173,6 +173,9 @@ func (d *Dumper) copyData(w io.Writer, dbName, schema, table string) error {
 	}
 	if len(colNames) == 0 {
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("select %s.%s: %w", schema, table, err)
+		}
 		var count int64
 		if err := d.conn.QueryRow(d.ctxOrBg(),
 			"SELECT count(*) FROM ONLY "+quotePGIdent(schema)+"."+quotePGIdent(table)).Scan(&count); err != nil {
@@ -367,8 +370,10 @@ func (d *Dumper) dumpACLs(w io.Writer, dbName string, tables []string) error {
 	}
 
 	viewRows, err := d.conn.Query(d.ctxOrBg(),
-		"SELECT table_schema, table_name FROM information_schema.views "+
-			"WHERE table_schema NOT IN ('pg_catalog', 'information_schema')")
+		"SELECT n.nspname, c.relname FROM pg_catalog.pg_class c "+
+			"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+
+			"WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') "+
+			"AND n.nspname NOT LIKE 'pg\\_%' ORDER BY c.oid")
 	if err == nil {
 		type viewRef struct{ schema, name string }
 		var views []viewRef
@@ -888,6 +893,11 @@ func (d *Dumper) writeBlobs(w io.Writer, dbName string, ordered []uint32) error 
 func (d *Dumper) dumpDatabase(w io.Writer, dbName string) error {
 	dbStart := time.Now()
 	fmt.Fprintf(w, "\n-- Database: %s\n", dbName)
+
+	// as pg_dump does: fail instead of dumping only the rows a policy lets through
+	if _, err := d.conn.Exec(d.ctxOrBg(), "SET row_security = off"); err != nil {
+		return fmt.Errorf("disable row security: %w", err)
+	}
 
 	snapshotCommitted := true
 	if d.SingleTransaction {
@@ -3148,8 +3158,11 @@ func (d *Dumper) dumpViews(w io.Writer, dbName string) error {
 		return nil
 	}
 	rows, err := d.conn.Query(d.ctxOrBg(),
-		"SELECT table_schema, table_name, COALESCE(view_definition, '') FROM information_schema.views "+
-			"WHERE table_schema NOT IN ('pg_catalog', 'information_schema')")
+		// information_schema.views hides the definition from roles that do not own the view
+		"SELECT n.nspname, c.relname, pg_catalog.pg_get_viewdef(c.oid) FROM pg_catalog.pg_class c "+
+			"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+
+			"WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') "+
+			"AND n.nspname NOT LIKE 'pg\\_%' ORDER BY c.oid")
 	if err != nil {
 		return fmt.Errorf("query views: %w", err)
 	}
@@ -3176,9 +3189,6 @@ func (d *Dumper) dumpViews(w io.Writer, dbName string) error {
 
 	for _, v := range views {
 		schema, name, def := v.schema, v.name, v.def
-		if def == "" {
-			continue
-		}
 		if extMembers[schema+"."+name] {
 			log.Trace("postgres", "skipped extension member", "database", dbName,
 				"view", schema+"."+name)
@@ -4185,14 +4195,13 @@ func (d *Dumper) listSchemas() ([]pgSchemaInfo, error) {
 
 func (d *Dumper) listTables(dbName string) ([]string, error) {
 	rows, err := d.conn.Query(d.ctxOrBg(),
-		"SELECT t.table_schema, t.table_name FROM information_schema.tables t "+
-			"WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') "+
-			"AND t.table_type = 'BASE TABLE' "+
-			"AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "+
-			"  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+
-			"  WHERE n.nspname = t.table_schema AND c.relname = t.table_name "+
-			"  AND c.relispartition) "+
-			"ORDER BY t.table_schema, t.table_name")
+		// information_schema.tables hides tables the role has no privilege on
+		"SELECT n.nspname, c.relname FROM pg_catalog.pg_class c "+
+			"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+
+			"WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition "+
+			"AND n.nspname NOT IN ('pg_catalog', 'information_schema') "+
+			"AND n.nspname NOT LIKE 'pg\\_%' "+
+			"ORDER BY n.nspname, c.relname")
 	if err != nil {
 		return nil, fmt.Errorf("list tables: %w", err)
 	}
